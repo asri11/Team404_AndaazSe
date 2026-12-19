@@ -1,3 +1,7 @@
-boto3
+boto3>=1.41.0
+botocore[crt]
 python-dotenv
 pytest
+strands-agents>=0.1.0
+pydantic>=2.9.0
+streamlit>=1.40.0
