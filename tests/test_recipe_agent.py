@@ -1,5 +1,6 @@
 """Tests for src.recipe_agent and src.schemas."""
 
+import os
 from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
@@ -7,14 +8,16 @@ from pydantic import ValidationError
 import src.recipe_agent as recipe_agent
 from recipe_storage import validate_recipe
 from src.recipe_agent import (
+    ADAPT_SYSTEM_PROMPT,
     COOK_ALONG_SYSTEM_PROMPT,
     RECIPE_SYSTEM_PROMPT,
     _build_bedrock_model,
     _build_boto_session,
+    adapt_recipe,
     ask_cooking_assistant,
     generate_recipe,
 )
-from src.schemas import RecipeResponse, UserPreferences
+from src.schemas import AdaptedRecipe, RecipeResponse, UserPreferences
 
 
 SAMPLE_TRANSCRIPT = (
@@ -166,23 +169,57 @@ def test_env_fallback_ignores_blank_strings(monkeypatch):
         return SimpleNamespace(region_name=kwargs.get("region_name"))
 
     class FakeBedrockModel:
-        def __init__(self, model_id, boto_session, temperature, max_tokens):
+        def __init__(self, model_id, boto_session, temperature, max_tokens, streaming):
             self.model_id = model_id
             self.boto_session = boto_session
             self.temperature = temperature
             self.max_tokens = max_tokens
+            self.streaming = streaming
 
     monkeypatch.setattr(recipe_agent.boto3, "Session", fake_session)
     monkeypatch.setattr(recipe_agent, "BedrockModel", FakeBedrockModel)
 
     model = _build_bedrock_model()
     assert model.model_id == "apac.amazon.nova-pro-v1:0"
-    assert model.max_tokens == 1500
+    assert model.max_tokens == 3000
+    assert model.streaming is False
     assert session_calls[-1] == {"region_name": "ap-south-1"}
 
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIATEST")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "   ")
     _build_boto_session()
+    assert "AWS_BEARER_TOKEN_BEDROCK" not in os.environ
     assert session_calls[-1]["aws_access_key_id"] == "AKIATEST"
     assert session_calls[-1]["aws_secret_access_key"] == "secret"
     assert session_calls[-1]["region_name"] == "ap-south-1"
+
+
+def test_adapt_recipe_bedrock_mode_passes_adapted_schema(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    base_resp = generate_recipe(SAMPLE_TRANSCRIPT)
+    monkeypatch.setenv("LLM_PROVIDER", "bedrock")
+
+    captured = {}
+
+    class FakeAgent:
+        def __init__(self, model, system_prompt):
+            captured["model"] = model
+            captured["system_prompt"] = system_prompt
+
+        def __call__(self, user_prompt, structured_output_model):
+            captured["user_prompt"] = user_prompt
+            captured["structured_output_model"] = structured_output_model
+            return SimpleNamespace(structured_output=base_resp.my_touch_recipe)
+
+    monkeypatch.setattr(recipe_agent, "_build_bedrock_model", lambda: "fake-bedrock-model")
+    monkeypatch.setattr(recipe_agent, "Agent", FakeAgent)
+
+    prefs = UserPreferences(dietary_tags=["Vegan"], target_servings=4)
+    adapted = adapt_recipe(base_resp, prefs)
+
+    assert isinstance(adapted, AdaptedRecipe)
+    assert captured["system_prompt"] == ADAPT_SYSTEM_PROMPT
+    assert captured["structured_output_model"] is AdaptedRecipe
+    assert "Vegan" in captured["user_prompt"]
+    assert "4" in captured["user_prompt"]

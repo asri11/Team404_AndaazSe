@@ -142,7 +142,10 @@ def test_my_recipes_empty_state_when_visited_directly() -> None:
     assert at.button(key="empty_step4_create_btn") is not None
 
 
-def test_live_backend_missing_modules_shows_clear_error() -> None:
+def test_live_backend_missing_modules_shows_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(backend_adapter, "_load_real_backend", lambda: None)
+    monkeypatch.setattr(backend_adapter, "_load_real_transcribe_fn", lambda: None)
+
     at = AppTest.from_file(APP_PATH, default_timeout=15).run()
     at.sidebar.toggle[0].set_value(False).run()
 
@@ -258,16 +261,20 @@ def test_real_backend_wiring_via_custom_module(tmp_path: Path, monkeypatch: pyte
     )
 
     monkeypatch.syspath_prepend(str(tmp_path))
-    assert backend_adapter.real_backend_available() is True
+    monkeypatch.delitem(sys.modules, "backend", raising=False)
+    try:
+        assert backend_adapter.real_backend_available() is True
 
-    t_res = backend_adapter.transcribe_audio(object(), use_mock=False)
-    assert t_res["text"] == "Real transcript from AWS"
+        t_res = backend_adapter.transcribe_audio(object(), use_mock=False)
+        assert t_res["text"] == "Real transcript from AWS"
 
-    r_res = backend_adapter.generate_recipe(t_res["text"], {}, use_mock=False)
-    assert r_res["title"] == "Real Agent Recipe"
+        r_res = backend_adapter.generate_recipe(t_res["text"], {}, use_mock=False)
+        assert r_res["title"] == "Real Agent Recipe"
 
-    s_res = backend_adapter.save_recipe(r_res, {"audio_filename": "clip.wav"}, use_mock=False)
-    assert s_res["reference_id"] == "aws-999"
+        s_res = backend_adapter.save_recipe(r_res, {"audio_filename": "clip.wav"}, use_mock=False)
+        assert s_res["reference_id"] == "aws-999"
+    finally:
+        sys.modules.pop("backend", None)
 
 
 # ---------------------------------------------------------------------------
@@ -420,3 +427,137 @@ def test_two_layer_toggle_and_cook_along_ui_flow() -> None:
     at.button(key="clear_qa_btn").click().run()
     assert not at.exception
     assert any("No mid-cook questions asked yet" in c.value for c in at.caption)
+
+
+def test_integrated_repo_modules_and_schema_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify backend_adapter wires audio_pipeline, src.recipe_agent, and storage with matching schemas."""
+    assert backend_adapter.real_backend_available() is True
+
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    recipe = backend_adapter.generate_recipe(
+        "Heat 2 tbsp oil, add 1 tsp jeera, 2 medium onions, 200 g paneer, salt swadanusar.",
+        {"text": "Medium steel katori used for oil measurement."},
+        use_mock=False,
+    )
+    assert recipe["title"] == "Homestyle Paneer Bhurji"
+    assert isinstance(recipe["ingredients"], list) and len(recipe["ingredients"]) == 5
+    assert any(i["uncertain"] for i in recipe["ingredients"])
+    assert isinstance(recipe["steps"], list) and all(isinstance(s, str) for s in recipe["steps"])
+    assert any("until" in s for s in recipe["steps"])
+    assert len(recipe["unclear_steps"]) >= 1
+    assert any("Visual note included:" in t for t in recipe["tips"])
+
+    answer, used_live = backend_adapter.ask_cooking_assistant(
+        "Too watery, how to fix?",
+        recipe,
+        preferences={"dietary_tags": ["Vegetarian"]},
+        use_mock=False,
+    )
+    assert used_live is True
+    assert "Homestyle Paneer Bhurji" in answer
+
+
+def test_adapt_mughlai_chicken_vegan_replaces_chicken_and_all_dairy() -> None:
+    mughlai_chicken = {
+        "title": "Mughlai Chicken",
+        "description": "Rich Mughlai chicken curry with creamy spiced gravy.",
+        "servings": "4 servings",
+        "ingredients": [
+            {"name": "Boneless chicken thighs", "quantity": "500", "unit": "g", "uncertain": False},
+            {"name": "Dahi (thick yogurt)", "quantity": "1/2", "unit": "cup", "uncertain": False},
+            {"name": "Ghee", "quantity": "2", "unit": "tbsp", "uncertain": False},
+            {"name": "Fresh cream (malai)", "quantity": "1/4", "unit": "cup", "uncertain": False},
+            {"name": "Butter", "quantity": "1", "unit": "tbsp", "uncertain": False},
+            {"name": "Cashews", "quantity": "10", "unit": "whole", "uncertain": False},
+        ],
+        "steps": [
+            "Marinate chicken with dahi and spices for 20 mins.",
+            "Heat ghee and butter, sear chicken pieces until golden.",
+            "Stir in cashew paste and finish with fresh cream.",
+        ],
+        "tips": [],
+        "unclear_steps": [],
+    }
+    prefs = {
+        **recipe_utils.default_my_touch_prefs(),
+        "dietary_tags": ["Vegan"],
+    }
+    adapted, changes = recipe_utils.adapt_recipe_my_touch(mughlai_chicken, prefs)
+
+    assert "chicken" not in adapted["title"].lower()
+    assert "vegan" in adapted["title"].lower()
+
+    names = [i["name"].lower() for i in adapted["ingredients"]]
+    for forbidden in ("chicken", "dahi", "yogurt", "ghee", "malai", "butter"):
+        if forbidden == "butter":
+            assert all("butter" not in n or "vegan butter" in n for n in names), names
+        elif forbidden == "yogurt":
+            assert all("soy" in n or "coconut" in n or "yogurt" not in n for n in names), names
+        else:
+            assert all(forbidden not in n for n in names), names
+
+    steps_text = " ".join(adapted["steps"]).lower()
+    assert "chicken" not in steps_text
+    assert "dahi" not in steps_text
+    assert "ghee" not in steps_text
+    assert len(changes) == 5
+
+    # Vegetarian (non-vegan) still replaces chicken while keeping dairy
+    veg_prefs = {**recipe_utils.default_my_touch_prefs(), "dietary_tags": ["Vegetarian"]}
+    veg_adapted, _ = recipe_utils.adapt_recipe_my_touch(mughlai_chicken, veg_prefs)
+    veg_names = [i["name"].lower() for i in veg_adapted["ingredients"]]
+    assert all("chicken" not in n for n in veg_names)
+    assert any("paneer" in n for n in veg_names)
+    assert any("ghee" in n for n in veg_names)
+
+
+def test_live_adapt_recipe_uses_strands_agent_and_caches(monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.recipe_agent as recipe_agent
+    from src.schemas import AdaptedRecipe, CookingStep, IngredientItem, IngredientSwap
+
+    backend_adapter._ADAPT_CACHE.clear()
+    monkeypatch.setenv("LLM_PROVIDER", "bedrock")
+
+    calls = {"count": 0}
+
+    def fake_adapt(recipe_ctx, user_prefs):
+        calls["count"] += 1
+        assert "Vegan" in user_prefs.dietary_tags
+        return AdaptedRecipe(
+            adapted_title="Mughlai Tofu & Soya Masala (Vegan)",
+            target_servings="2 servings",
+            ingredients=[
+                IngredientItem(name="Soya chunks", quantity="200 g", is_estimated=False),
+                IngredientItem(name="Coconut cream", quantity="1/4 cup", is_estimated=False),
+            ],
+            steps=[
+                CookingStep(step_number=1, instruction="Simmer soya chunks in coconut cream gravy.", duration_minutes=8)
+            ],
+            changes_made=[
+                IngredientSwap(
+                    original_ingredient="Chicken",
+                    replacement_ingredient="Soya chunks",
+                    reason="Vegan preference",
+                )
+            ],
+            chef_tip="Press soya chunks dry before adding to the masala.",
+        )
+
+    monkeypatch.setattr(recipe_agent, "adapt_recipe", fake_adapt)
+
+    base = {
+        "title": "Mughlai Chicken",
+        "servings": "2 servings",
+        "ingredients": [{"name": "Chicken", "quantity": "200", "unit": "g", "uncertain": False}],
+        "steps": ["Cook chicken in cream."],
+    }
+    prefs = {**recipe_utils.default_my_touch_prefs(), "dietary_tags": ["Vegan"]}
+
+    adapted1, changes1 = backend_adapter.adapt_recipe(base, prefs, use_mock=False)
+    adapted2, changes2 = backend_adapter.adapt_recipe(base, prefs, use_mock=False)
+
+    assert calls["count"] == 1  # cached on repeated Streamlit render
+    assert adapted1["title"] == "Mughlai Tofu & Soya Masala (Vegan)"
+    assert adapted2["title"] == adapted1["title"]
+    assert changes1[0]["to"] == "Soya chunks"
+    assert changes2 == changes1

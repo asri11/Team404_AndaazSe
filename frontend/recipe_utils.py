@@ -491,8 +491,33 @@ def _replace_text_case_preserving(text: str, old_term: str, new_term: str) -> st
     """Replace whole-word occurrences of old_term in step prose cleanly."""
     if not old_term or not new_term:
         return text
-    pattern = re.compile(re.escape(old_term), re.IGNORECASE)
+    pattern = re.compile(rf"\b{re.escape(old_term)}\b", re.IGNORECASE)
     return pattern.sub(new_term, text)
+
+
+def _apply_ingredient_swap(
+    item: dict,
+    orig_name: str,
+    replacement: str,
+    reason: str,
+    changelog: list[dict],
+    category: str = "Dietary / Allergy",
+    note: str | None = None,
+) -> str:
+    """Update an ingredient item in place and log the swap to changelog."""
+    item["name"] = replacement
+    item["note"] = note if note is not None else reason
+    item["adapted_tag"] = "Swapped"
+    changelog.append(
+        {
+            "category": category,
+            "ingredient": orig_name,
+            "from": orig_name,
+            "to": replacement,
+            "reason": reason,
+        }
+    )
+    return replacement.lower()
 
 
 def adapt_recipe_my_touch(
@@ -513,6 +538,8 @@ def adapt_recipe_my_touch(
     ]
 
     is_vegan = "vegan" in dietary_set
+    is_jain = "jain (no onion/garlic)" in dietary_set
+    is_vegetarian = is_vegan or is_jain or "vegetarian" in dietary_set
     is_dairy_free = is_vegan or "dairy-free" in dietary_set or "dairy" in allergy_set
     is_nut_free = (
         "nut-free" in dietary_set
@@ -522,7 +549,6 @@ def adapt_recipe_my_touch(
     )
     is_gluten_free = "gluten-free" in dietary_set or "gluten" in allergy_set
     is_low_sugar = "low-sugar" in dietary_set
-    is_jain = "jain (no onion/garlic)" in dietary_set
     avoid_garlic = is_jain or "garlic" in allergy_set or "garlic" in custom_allergens
     avoid_onion = is_jain or "onion" in allergy_set or "onion" in custom_allergens
 
@@ -626,67 +652,84 @@ def adapt_recipe_my_touch(
 
         # Dietary & allergy swaps (only if pantry didn't already replace this ingredient)
         if not pantry_matched:
+            if is_vegetarian and any(k in lower_name for k in ("chicken stock", "chicken broth", "bone broth", "meat stock", "fish sauce")):
+                replacement = "Vegetable broth" if "broth" in lower_name or "stock" in lower_name else "Tamari or vegan mushroom stir-fry sauce"
+                reason = "Vegan / vegetarian swap for animal-based stock or sauce."
+                lower_name = _apply_ingredient_swap(item, orig_name, replacement, reason, changelog)
+                step_replacements.extend([("chicken stock", "vegetable broth"), ("chicken broth", "vegetable broth"), ("bone broth", "vegetable broth")])
+
+            elif is_vegetarian and any(k in lower_name for k in ("chicken", "mutton", "lamb", "goat", "keema", "beef", "pork", "fish", "prawn", "shrimp", "seafood", "egg")):
+                if "chicken" in lower_name:
+                    replacement = "Soya chunks (rehydrated) or extra-firm tofu cubes" if is_vegan else "Paneer cubes or soya chunks"
+                    step_target = "soya chunks / tofu" if is_vegan else "paneer / soya chunks"
+                    step_replacements.extend([("boneless chicken", step_target), ("chicken pieces", step_target), ("chicken", step_target)])
+                elif any(k in lower_name for k in ("mutton", "lamb", "goat", "keema", "beef", "pork")):
+                    replacement = "Tender young jackfruit (kathal) or soya chunks"
+                    for term in ("mutton", "lamb", "goat", "keema", "beef", "pork"):
+                        step_replacements.append((term, "young jackfruit / soya chunks"))
+                elif any(k in lower_name for k in ("fish", "prawn", "shrimp", "seafood")):
+                    replacement = "Extra-firm tofu or crispy hearts of palm"
+                    for term in ("prawns", "prawn", "shrimp", "fish"):
+                        step_replacements.append((term, "tofu"))
+                else:
+                    replacement = "Silken tofu or flax egg (1 tbsp flaxseed + 3 tbsp water per egg)"
+                    step_replacements.extend([("eggs", "flax egg / silken tofu"), ("egg", "flax egg / silken tofu")])
+
+                reason = "Vegan protein swap." if is_vegan else "Vegetarian protein swap."
+                lower_name = _apply_ingredient_swap(item, orig_name, replacement, reason, changelog)
+
             if is_dairy_free and any(k in lower_name for k in ("ghee", "clarified butter")):
                 replacement = "Neutral cooking oil or coconut oil"
-                item["name"] = replacement
-                item["note"] = "Dairy-free / vegan swap for ghee."
-                item["adapted_tag"] = "Swapped"
-                changelog.append(
-                    {
-                        "category": "Dietary / Allergy",
-                        "ingredient": orig_name,
-                        "from": orig_name,
-                        "to": replacement,
-                        "reason": "Dairy-free / vegan preference.",
-                    }
-                )
-                step_replacements.append(("ghee", "oil"))
-                lower_name = replacement.lower()
+                lower_name = _apply_ingredient_swap(item, orig_name, replacement, "Dairy-free / vegan swap for ghee.", changelog)
+                step_replacements.extend([("clarified butter", "oil"), ("ghee", "oil")])
 
-            elif is_dairy_free and "milk" in lower_name and "coconut" not in lower_name and "oat" not in lower_name and "soy" not in lower_name:
-                replacement = "Oat milk or soy milk" if is_nut_free else "Oat milk or unsweetened almond milk"
+            elif is_dairy_free and any(k in lower_name for k in ("khoya", "mawa", "chenna")):
+                replacement = "Roasted melon-seed paste + coconut cream" if is_nut_free else "Almond flour + coconut cream paste"
+                lower_name = _apply_ingredient_swap(item, orig_name, replacement, "Dairy-free / vegan swap for milk solids.", changelog)
+                step_replacements.extend([("khoya", "nut/coconut paste"), ("mawa", "nut/coconut paste")])
+
+            elif is_dairy_free and any(k in lower_name for k in ("malai", "heavy cream", "fresh cream", "cream")) and "coconut" not in lower_name and "oat" not in lower_name and "cashew" not in lower_name:
+                replacement = "Coconut cream or oat cream" if is_nut_free else "Coconut cream or blended cashew cream"
+                lower_name = _apply_ingredient_swap(item, orig_name, replacement, "Dairy-free / vegan swap for cream.", changelog)
+                step_replacements.extend([("fresh cream", "coconut cream"), ("heavy cream", "coconut cream"), ("malai", "coconut cream"), ("cream", "coconut cream")])
+
+            elif is_dairy_free and any(k in lower_name for k in ("curd", "dahi", "yogurt", "yoghurt", "chaas", "buttermilk")) and "coconut" not in lower_name and "soy" not in lower_name:
+                replacement = "Unsweetened soy or coconut yogurt" if not any(k in lower_name for k in ("chaas", "buttermilk")) else "Unsweetened soy buttermilk"
+                lower_name = _apply_ingredient_swap(item, orig_name, replacement, "Dairy-free / vegan swap for curd/yogurt.", changelog)
+                step_replacements.extend([("dahi", "plant yogurt"), ("curd", "plant yogurt"), ("yogurt", "plant yogurt"), ("yoghurt", "plant yogurt"), ("buttermilk", "soy buttermilk"), ("chaas", "soy buttermilk")])
+
+            elif is_dairy_free and any(k in lower_name for k in ("butter", "makkhan")) and "vegan" not in lower_name and "peanut" not in lower_name and "almond" not in lower_name and "cashew" not in lower_name:
+                replacement = "Olive oil or vegan butter"
+                lower_name = _apply_ingredient_swap(item, orig_name, replacement, "Dairy-free / vegan swap for butter.", changelog)
+                step_replacements.extend([("makkhan", "vegan butter / oil"), ("butter", "vegan butter / oil")])
+
+            elif is_dairy_free and any(k in lower_name for k in ("paneer", "cottage cheese")):
+                replacement = "Extra-firm tofu, cubed"
+                lower_name = _apply_ingredient_swap(item, orig_name, replacement, "Dairy-free / vegan swap for paneer.", changelog)
+                step_replacements.extend([("cottage cheese", "extra-firm tofu"), ("paneer", "extra-firm tofu")])
+
+            elif is_dairy_free and any(k in lower_name for k in ("cheese", "cheddar", "mozzarella", "parmesan")) and "vegan" not in lower_name:
+                replacement = "Vegan cheese or nutritional yeast"
+                lower_name = _apply_ingredient_swap(item, orig_name, replacement, "Dairy-free / vegan swap for cheese.", changelog)
+                step_replacements.append(("cheese", "vegan cheese"))
+
+            elif is_dairy_free and any(k in lower_name for k in ("milk", "doodh")) and not any(p in lower_name for p in ("coconut", "oat", "soy", "almond", "cashew", "plant")):
+                if "condensed" in lower_name:
+                    replacement = "Sweetened condensed coconut milk"
+                else:
+                    replacement = "Oat milk or soy milk" if is_nut_free else "Oat milk or unsweetened almond milk"
                 reason = (
                     "Dairy-free & nut-free swap (avoided almond milk)."
                     if is_nut_free
                     else "Dairy-free / vegan swap for dairy milk."
                 )
-                item["name"] = replacement
-                item["note"] = reason
-                item["adapted_tag"] = "Swapped"
-                changelog.append(
-                    {
-                        "category": "Dietary / Allergy",
-                        "ingredient": orig_name,
-                        "from": orig_name,
-                        "to": replacement,
-                        "reason": reason,
-                    }
-                )
-                step_replacements.append(("milk", "oat milk" if is_nut_free else "plant milk"))
-                lower_name = replacement.lower()
+                lower_name = _apply_ingredient_swap(item, orig_name, replacement, reason, changelog)
+                step_replacements.extend([("doodh", "plant milk"), ("milk", "oat milk" if is_nut_free else "plant milk")])
 
-            elif is_dairy_free and any(k in lower_name for k in ("butter", "cream", "curd", "yogurt", "paneer")):
-                if "paneer" in lower_name:
-                    replacement = "Extra-firm tofu, cubed"
-                elif "cream" in lower_name:
-                    replacement = "Coconut cream"
-                elif "curd" in lower_name or "yogurt" in lower_name:
-                    replacement = "Unsweetened coconut or soy yogurt"
-                else:
-                    replacement = "Olive oil or vegan butter"
-                item["name"] = replacement
-                item["note"] = "Dairy-free swap."
-                item["adapted_tag"] = "Swapped"
-                changelog.append(
-                    {
-                        "category": "Dietary / Allergy",
-                        "ingredient": orig_name,
-                        "from": orig_name,
-                        "to": replacement,
-                        "reason": "Dairy-free / vegan preference.",
-                    }
-                )
-                lower_name = replacement.lower()
+            if is_vegan and any(k in lower_name for k in ("honey", "shahad")):
+                replacement = "Maple syrup or date syrup"
+                lower_name = _apply_ingredient_swap(item, orig_name, replacement, "Vegan swap for honey.", changelog)
+                step_replacements.extend([("shahad", "maple syrup"), ("honey", "maple syrup")])
 
             if is_nut_free and any(k in lower_name for k in ("almond", "cashew", "peanut", "walnut", "pistachio")):
                 replacement = "Roasted sunflower or melon seeds (magaz)"
@@ -869,12 +912,23 @@ def adapt_recipe_my_touch(
 
     adapted["ingredients"] = new_ingredients
 
-    # 3. Gently reflect key swaps in step wording
+    # 3. Gently reflect key swaps in step wording and recipe title
+    if is_vegetarian:
+        title_str = str(adapted.get("title") or "")
+        protein_label = "Tofu & Soya" if is_vegan else "Paneer & Soya"
+        for meat_word in ("Chicken", "Mutton", "Lamb", "Goat", "Fish", "Prawn", "Prawns"):
+            if re.search(rf"\b{meat_word}\b", title_str, flags=re.IGNORECASE):
+                title_str = re.sub(rf"\b{meat_word}\b", protein_label, title_str, flags=re.IGNORECASE)
+        if title_str != str(adapted.get("title") or ""):
+            adapted["title"] = f"{title_str} ({'Vegan' if is_vegan else 'Vegetarian'})"
+
     if step_replacements:
         updated_steps = []
+        # Apply longer phrases first so multi-word terms take precedence over single words.
+        ordered_swaps = sorted(step_replacements, key=lambda pair: len(pair[0]), reverse=True)
         for s in steps:
             updated_s = s
-            for old_t, new_t in step_replacements:
+            for old_t, new_t in ordered_swaps:
                 updated_s = _replace_text_case_preserving(updated_s, old_t, new_t)
             updated_steps.append(updated_s)
         adapted["steps"] = updated_steps
