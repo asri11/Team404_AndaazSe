@@ -18,15 +18,24 @@ from src.schemas import (
 load_dotenv()
 
 
+def _env_or_default(name: str, default: str = "") -> str:
+    """Return stripped env var value or fallback default when unset/blank."""
+    return (os.getenv(name) or "").strip() or default
+
+
 def _build_boto_session() -> boto3.Session:
     """
     Creates a boto3 Session using explicit AWS_ACCESS_KEY_ID/SECRET if set in .env,
     otherwise falls back to AWS_PROFILE (e.g., 'andaazse') or default credentials.
     """
-    region_name = os.getenv("AWS_REGION", "ap-south-1")
-    access_key = os.getenv("AWS_ACCESS_KEY_ID")
-    secret_key = os.getenv("AWS_SECRET_ACCESS_KEY")
-    session_token = os.getenv("AWS_SESSION_TOKEN")
+    # Empty AWS_BEARER_TOKEN_BEDROCK="" in .env causes botocore to skip SigV4 and fail.
+    if not _env_or_default("AWS_BEARER_TOKEN_BEDROCK"):
+        os.environ.pop("AWS_BEARER_TOKEN_BEDROCK", None)
+
+    region_name = _env_or_default("AWS_REGION", "ap-south-1")
+    access_key = _env_or_default("AWS_ACCESS_KEY_ID")
+    secret_key = _env_or_default("AWS_SECRET_ACCESS_KEY")
+    session_token = _env_or_default("AWS_SESSION_TOKEN")
 
     if access_key and secret_key:
         return boto3.Session(
@@ -36,22 +45,41 @@ def _build_boto_session() -> boto3.Session:
             region_name=region_name,
         )
 
-    profile_name = os.getenv("AWS_PROFILE")
+    profile_name = _env_or_default("AWS_PROFILE")
     if profile_name:
         return boto3.Session(profile_name=profile_name, region_name=region_name)
 
     return boto3.Session(region_name=region_name)
 
 
-def _build_bedrock_model() -> BedrockModel:
-    """Initializes BedrockModel for Amazon Bedrock in ap-south-1."""
-    model_id = os.getenv("BEDROCK_MODEL_ID", "apac.amazon.nova-pro-v1:0")
+def _build_bedrock_model(model_id_override: Optional[str] = None) -> BedrockModel:
+    """Initializes BedrockModel for Amazon Bedrock (non-streaming to avoid ToolUse stream errors)."""
+    model_id = model_id_override or _env_or_default("BEDROCK_MODEL_ID", "apac.amazon.nova-pro-v1:0")
+    max_tokens = int(_env_or_default("BEDROCK_MAX_TOKENS", "3000"))
     session = _build_boto_session()
     return BedrockModel(
         model_id=model_id,
         boto_session=session,
         temperature=0.2,
+        max_tokens=max_tokens,
+        streaming=False,
     )
+
+
+def _invoke_structured_agent(user_prompt: str, system_prompt: str, output_model: type):
+    """Run Strands structured output with automatic Nova Pro fallback on ToolUse stream errors."""
+    model = _build_bedrock_model()
+    agent = Agent(model=model, system_prompt=system_prompt)
+    try:
+        return agent(user_prompt, structured_output_model=output_model).structured_output
+    except Exception as exc:
+        err_text = str(exc)
+        current_id = _env_or_default("BEDROCK_MODEL_ID", "apac.amazon.nova-pro-v1:0")
+        if ("ToolUse" in err_text or "modelStreamErrorException" in err_text) and "nova-lite" in current_id:
+            fallback_model = _build_bedrock_model(model_id_override="apac.amazon.nova-pro-v1:0")
+            fallback_agent = Agent(model=fallback_model, system_prompt=system_prompt)
+            return fallback_agent(user_prompt, structured_output_model=output_model).structured_output
+        raise
 
 
 RECIPE_SYSTEM_PROMPT = """
@@ -75,6 +103,17 @@ You MUST produce two distinct layers in your structured output:
 COOK_ALONG_SYSTEM_PROMPT = """
 You are a real-time kitchen companion helping a home cook follow their Andaaz Se recipe step by step.
 Answer concise, practical mid-cook questions (troubleshooting consistency, fixing over-salting/spice, timing cues, quick swaps, or scaling) based strictly on the provided recipe context. Keep answers clear, encouraging, and directly actionable while their stove is on.
+""".strip()
+
+
+ADAPT_SYSTEM_PROMPT = """
+You are adapting an authentic Layer 1 home-cooking recipe into a personalized Layer 2 ('My Touch') recipe.
+Rules:
+- If 'Vegan' is requested: remove ALL meat, poultry, seafood, eggs, honey, and ALL dairy (ghee, butter, makkhan, cream, malai, dahi/curd/yogurt, paneer, milk, khoya/mawa, cheese) from BOTH ingredients and steps, replacing each with authentic Indian plant-based alternatives (e.g., soya chunks / extra-firm tofu / jackfruit, coconut or cashew cream, soy/coconut yogurt, vegan butter or oil).
+- If 'Vegetarian' is requested: remove ALL meat, poultry, seafood, and eggs (e.g., paneer, soya chunks, or jackfruit).
+- Strictly eliminate all listed allergens from both ingredients and steps.
+- Scale ingredient quantities cleanly to match 'target_servings' and adjust spice/oil/salt/pantry notes.
+- Update 'adapted_title' when the main protein changes, and record every substitution in 'changes_made'.
 """.strip()
 
 
@@ -161,14 +200,8 @@ def generate_recipe(
 
     prefs = preferences or UserPreferences()
 
-    if os.getenv("LLM_PROVIDER", "bedrock").lower() == "mock":
+    if _env_or_default("LLM_PROVIDER", "bedrock").lower() == "mock":
         return _mock_generate_recipe(cleaned, prefs)
-
-    model = _build_bedrock_model()
-    agent = Agent(
-        model=model,
-        system_prompt=RECIPE_SYSTEM_PROMPT,
-    )
 
     user_prompt = f"""
 Analyze the following cooking video transcript and generate both Layer 1 (Original Recipe) and Layer 2 (My Touch Adapted Recipe).
@@ -184,8 +217,42 @@ Analyze the following cooking video transcript and generate both Layer 1 (Origin
 - Pantry / custom notes: {prefs.pantry_notes or 'None'}
 """.strip()
 
-    result = agent(user_prompt, structured_output_model=RecipeResponse)
-    return result.structured_output
+    return _invoke_structured_agent(user_prompt, RECIPE_SYSTEM_PROMPT, RecipeResponse)
+
+
+def adapt_recipe(
+    recipe_context: RecipeResponse | OriginalRecipe,
+    preferences: Optional[UserPreferences] = None,
+) -> AdaptedRecipe:
+    """
+    Adapts a Layer 1 OriginalRecipe into a Layer 2 ('My Touch') AdaptedRecipe
+    applying dietary rules (e.g., Vegan, Vegetarian), allergies, spice/scaling, and pantry notes.
+    """
+    original = (
+        recipe_context.original_recipe
+        if isinstance(recipe_context, RecipeResponse)
+        else recipe_context
+    )
+    prefs = preferences or UserPreferences()
+
+    if _env_or_default("LLM_PROVIDER", "bedrock").lower() == "mock":
+        return _mock_generate_recipe(original.title, prefs).my_touch_recipe
+
+    user_prompt = f"""
+Adapt this Layer 1 Original Recipe into a Layer 2 'My Touch' recipe.
+
+--- LAYER 1 ORIGINAL RECIPE ---
+{original.model_dump_json(indent=2)}
+
+--- USER 'MY TOUCH' PREFERENCES ---
+- Allergies to strictly exclude: {', '.join(prefs.allergies) if prefs.allergies else 'None'}
+- Dietary preferences: {', '.join(prefs.dietary_tags) if prefs.dietary_tags else 'None'}
+- Desired spice level: {prefs.spice_level}
+- Target servings: {prefs.target_servings}
+- Pantry / custom notes: {prefs.pantry_notes or 'None'}
+""".strip()
+
+    return _invoke_structured_agent(user_prompt, ADAPT_SYSTEM_PROMPT, AdaptedRecipe)
 
 
 def ask_cooking_assistant(
@@ -200,8 +267,12 @@ def ask_cooking_assistant(
     if not cleaned_q:
         raise ValueError("Cooking question cannot be empty.")
 
-    if os.getenv("LLM_PROVIDER", "bedrock").lower() == "mock":
-        return f"Based on your {active_layer} recipe ({recipe_context.title}), simmer uncovered on medium heat for 2-3 minutes to reduce excess moisture."
+    layer = (active_layer or "my_touch").strip().lower()
+    if layer not in {"my_touch", "original"}:
+        raise ValueError("active_layer must be 'my_touch' or 'original'.")
+
+    if _env_or_default("LLM_PROVIDER", "bedrock").lower() == "mock":
+        return f"Based on your {layer} recipe ({recipe_context.title}), simmer uncovered on medium heat for 2-3 minutes to reduce excess moisture."
 
     model = _build_bedrock_model()
     assistant = Agent(
@@ -211,12 +282,12 @@ def ask_cooking_assistant(
 
     chosen_recipe = (
         recipe_context.my_touch_recipe.model_dump_json(indent=2)
-        if active_layer == "my_touch"
+        if layer == "my_touch"
         else recipe_context.original_recipe.model_dump_json(indent=2)
     )
 
     prompt = f"""
-Active Recipe ({active_layer}):
+Active Recipe ({layer}):
 {chosen_recipe}
 
 Cook's Question:
