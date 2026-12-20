@@ -18,15 +18,20 @@ from src.schemas import (
 load_dotenv()
 
 
+def _env_or_default(name: str, default: str = "") -> str:
+    """Return stripped env var value or fallback default when unset/blank."""
+    return (os.getenv(name) or "").strip() or default
+
+
 def _build_boto_session() -> boto3.Session:
     """
     Creates a boto3 Session using explicit AWS_ACCESS_KEY_ID/SECRET if set in .env,
     otherwise falls back to AWS_PROFILE (e.g., 'andaazse') or default credentials.
     """
-    region_name = os.getenv("AWS_REGION", "ap-south-1")
-    access_key = os.getenv("AWS_ACCESS_KEY_ID")
-    secret_key = os.getenv("AWS_SECRET_ACCESS_KEY")
-    session_token = os.getenv("AWS_SESSION_TOKEN")
+    region_name = _env_or_default("AWS_REGION", "ap-south-1")
+    access_key = _env_or_default("AWS_ACCESS_KEY_ID")
+    secret_key = _env_or_default("AWS_SECRET_ACCESS_KEY")
+    session_token = _env_or_default("AWS_SESSION_TOKEN")
 
     if access_key and secret_key:
         return boto3.Session(
@@ -36,7 +41,7 @@ def _build_boto_session() -> boto3.Session:
             region_name=region_name,
         )
 
-    profile_name = os.getenv("AWS_PROFILE")
+    profile_name = _env_or_default("AWS_PROFILE")
     if profile_name:
         return boto3.Session(profile_name=profile_name, region_name=region_name)
 
@@ -45,7 +50,7 @@ def _build_boto_session() -> boto3.Session:
 
 def _build_bedrock_model() -> BedrockModel:
     """Initializes BedrockModel for Amazon Bedrock in ap-south-1."""
-    model_id = os.getenv("BEDROCK_MODEL_ID", "apac.amazon.nova-pro-v1:0")
+    model_id = _env_or_default("BEDROCK_MODEL_ID", "apac.amazon.nova-pro-v1:0")
     session = _build_boto_session()
     return BedrockModel(
         model_id=model_id,
@@ -161,7 +166,7 @@ def generate_recipe(
 
     prefs = preferences or UserPreferences()
 
-    if os.getenv("LLM_PROVIDER", "bedrock").lower() == "mock":
+    if _env_or_default("LLM_PROVIDER", "bedrock").lower() == "mock":
         return _mock_generate_recipe(cleaned, prefs)
 
     model = _build_bedrock_model()
@@ -200,8 +205,12 @@ def ask_cooking_assistant(
     if not cleaned_q:
         raise ValueError("Cooking question cannot be empty.")
 
-    if os.getenv("LLM_PROVIDER", "bedrock").lower() == "mock":
-        return f"Based on your {active_layer} recipe ({recipe_context.title}), simmer uncovered on medium heat for 2-3 minutes to reduce excess moisture."
+    layer = (active_layer or "my_touch").strip().lower()
+    if layer not in {"my_touch", "original"}:
+        raise ValueError("active_layer must be 'my_touch' or 'original'.")
+
+    if _env_or_default("LLM_PROVIDER", "bedrock").lower() == "mock":
+        return f"Based on your {layer} recipe ({recipe_context.title}), simmer uncovered on medium heat for 2-3 minutes to reduce excess moisture."
 
     model = _build_bedrock_model()
     assistant = Agent(
@@ -211,12 +220,12 @@ def ask_cooking_assistant(
 
     chosen_recipe = (
         recipe_context.my_touch_recipe.model_dump_json(indent=2)
-        if active_layer == "my_touch"
+        if layer == "my_touch"
         else recipe_context.original_recipe.model_dump_json(indent=2)
     )
 
     prompt = f"""
-Active Recipe ({active_layer}):
+Active Recipe ({layer}):
 {chosen_recipe}
 
 Cook's Question:
