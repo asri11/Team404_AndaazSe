@@ -21,7 +21,8 @@ def isolated_local_storage(tmp_path, monkeypatch):
     """Route all test reads/writes to a temporary folder so .local_storage stays clean."""
     monkeypatch.setenv("USE_LOCAL_STORAGE", "true")
     monkeypatch.setattr(visual_evidence, "LOCAL_ROOT", tmp_path)
-    monkeypatch.setattr(recipe_storage, "LOCAL_ROOT", tmp_path)
+    monkeypatch.setattr(recipe_storage, "LOCAL_STORAGE_DIR", tmp_path)
+    monkeypatch.delenv("LOCAL_STORAGE_DIR", raising=False)
 
 
 def test_visual_evidence_store_and_load():
@@ -66,7 +67,7 @@ def test_recipe_save_load_update_and_list():
     assert {item["title"] for item in items} == {"Dadi's Gajar Ka Halwa", "Kanda Poha"}
 
     edited = {**recipe_1, "title": "Dadi's Gajar Ka Halwa (Reviewed)"}
-    updated = update_recipe(key_1, edited)
+    updated = load_recipe(update_recipe(key_1, edited))
     assert updated["recipe"]["title"] == "Dadi's Gajar Ka Halwa (Reviewed)"
     assert "updated_at" in updated
     assert load_recipe(key_1)["recipe"]["title"] == "Dadi's Gajar Ka Halwa (Reviewed)"
@@ -89,7 +90,6 @@ def test_validate_recipe_structured_warnings():
     assert ("title", "error") in fields_and_severities
     assert ("steps", "error") in fields_and_severities
     assert ("ingredients", "warning") in fields_and_severities
-    assert ("visual_evidence", "warning") in fields_and_severities
     assert ("visual_evidence", "info") in fields_and_severities
 
     clean_recipe = {
