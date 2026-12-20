@@ -15,11 +15,12 @@ from __future__ import annotations
 import importlib
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable
 
-# Ensure repo root modules (storage.py, recipe_storage.py, visual_evidence.py)
-# are importable even when Streamlit is launched from inside the frontend subfolder.
+# Ensure repo root modules (audio_pipeline.py, src/, storage.py, recipe_storage.py,
+# visual_evidence.py) are importable even when Streamlit is launched from frontend/.
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
@@ -43,6 +44,25 @@ DEFAULT_USE_MOCK = os.getenv("ANDAAZ_USE_MOCK", "true").strip().lower() != "fals
 # storage even while transcribe_audio() and generate_recipe() stay in Mock Mode.
 USE_REAL_STORAGE = os.getenv("ANDAAZ_LIVE_STORAGE", "false").strip().lower() == "true"
 
+_ANDAAZ_PATTERN = re.compile(
+    r"\b("
+    r"katori|mutthi|fistful|handful|pinch|chutki|andaaz|swad\w*|to taste|"
+    r"as needed|as required|generous|splash|dash|little|some|approx|about|~"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+class _NamedAudioBytes:
+    """Fallback wrapper when raw audio bytes or a nameless stream is passed."""
+
+    def __init__(self, data: bytes, name: str = "recording.wav") -> None:
+        self._data = data
+        self.name = name
+
+    def getvalue(self) -> bytes:
+        return self._data
+
 
 def _use_real_storage() -> bool:
     """Evaluate ANDAAZ_LIVE_STORAGE dynamically while respecting module-level override."""
@@ -52,16 +72,306 @@ def _use_real_storage() -> bool:
     return USE_REAL_STORAGE
 
 
+def _looks_like_andaaz(quantity: str) -> bool:
+    return bool(_ANDAAZ_PATTERN.search(quantity or ""))
+
+
+def _format_cooking_step(step: Any) -> str:
+    """Convert a Pydantic CookingStep, dict, or string into a readable step string."""
+    if isinstance(step, str):
+        return step.strip()
+
+    if isinstance(step, dict):
+        instruction = str(step.get("instruction") or step.get("text") or "").strip()
+        duration = step.get("duration_minutes")
+        cue = str(step.get("visual_cue") or "").strip()
+    else:
+        instruction = str(getattr(step, "instruction", "") or "").strip()
+        duration = getattr(step, "duration_minutes", None)
+        cue = str(getattr(step, "visual_cue", "") or "").strip()
+
+    if not instruction:
+        return str(step).strip()
+
+    extras: list[str] = []
+    if duration is not None and duration > 0:
+        extras.append(f"~{duration} min")
+    if cue:
+        extras.append(f"watch for: {cue}")
+
+    if extras:
+        return f"{instruction} ({'; '.join(extras)})"
+    return instruction
+
+
+def _recipe_response_to_frontend_dict(raw_response: Any) -> dict:
+    """Convert `src.schemas.RecipeResponse` into the dict format expected by Streamlit."""
+    orig = getattr(raw_response, "original_recipe", None)
+    my_touch = getattr(raw_response, "my_touch_recipe", None)
+    if orig is None:
+        if hasattr(raw_response, "model_dump"):
+            return raw_response.model_dump()
+        raise TypeError(
+            "Unsupported recipe response object from recipe agent: "
+            f"{type(raw_response).__name__}"
+        )
+
+    ingredients: list[dict] = []
+    for item in getattr(orig, "ingredients", []) or []:
+        name = str(getattr(item, "name", "") or "Unnamed ingredient").strip()
+        qty = str(getattr(item, "quantity", "") or "").strip()
+        notes = str(getattr(item, "notes", "") or "").strip()
+        is_estimated = bool(getattr(item, "is_estimated", False))
+        ingredients.append(
+            {
+                "name": name,
+                "quantity": qty,
+                "unit": "",
+                "uncertain": is_estimated or _looks_like_andaaz(qty),
+                "original_phrase": f"{qty} {name}".strip(),
+                "note": notes,
+            }
+        )
+
+    raw_steps = list(getattr(orig, "steps", []) or [])
+    raw_steps.sort(key=lambda s: getattr(s, "step_number", 0))
+    steps = [_format_cooking_step(s) for s in raw_steps]
+    steps = [s for s in steps if s]
+
+    total_minutes = sum(
+        int(getattr(s, "duration_minutes", 0) or 0)
+        for s in raw_steps
+        if getattr(s, "duration_minutes", None)
+    )
+    cook_time = f"~{total_minutes} mins" if total_minutes > 0 else "Not specified"
+
+    tips: list[str] = []
+    chef_tip = str(getattr(my_touch, "chef_tip", "") or "").strip()
+    if chef_tip:
+        tips.append(chef_tip)
+
+    unclear_steps = [
+        str(item).strip()
+        for item in (getattr(orig, "missing_or_unclear_details", []) or [])
+        if str(item).strip()
+    ]
+
+    title = (
+        str(getattr(orig, "title", "") or "").strip()
+        or str(getattr(raw_response, "title", "") or "").strip()
+        or "Untitled Recipe"
+    )
+    description = str(getattr(raw_response, "dish_summary", "") or "").strip()
+    servings = str(getattr(orig, "servings", "") or "Not specified").strip()
+
+    return {
+        "title": title,
+        "description": description,
+        "servings": servings,
+        "prep_time": "Not specified",
+        "cook_time": cook_time,
+        "ingredients": ingredients,
+        "steps": steps,
+        "tips": tips,
+        "unclear_steps": unclear_steps,
+        "source_notes": (
+            "Extracted by Andaaz Se AI (Amazon Bedrock) preserving authentic "
+            "spoken andaaz measurements."
+        ),
+        "layer": "original",
+        "layer_label": "Layer 1 · Honest Original (As Filmed)",
+    }
+
+
+def _build_user_preferences(visual_notes: dict | None) -> Any:
+    """Build `src.schemas.UserPreferences` safely from optional frontend visual_notes/prefs."""
+    schemas_mod = importlib.import_module("src.schemas")
+    UserPreferences = getattr(schemas_mod, "UserPreferences")
+
+    vn = visual_notes if isinstance(visual_notes, dict) else {}
+    pref_src = vn.get("preferences") or vn.get("my_touch_prefs") or vn
+    if not isinstance(pref_src, dict):
+        pref_src = {}
+
+    allergies = pref_src.get("allergies") or []
+    if isinstance(allergies, str):
+        allergies = [a.strip() for a in allergies.split(",") if a.strip()]
+
+    dietary_tags = pref_src.get("dietary_tags") or pref_src.get("diet") or []
+    if isinstance(dietary_tags, str):
+        dietary_tags = [d.strip() for d in dietary_tags.split(",") if d.strip()]
+
+    spice_level = str(pref_src.get("spice_level") or "Medium").strip() or "Medium"
+
+    raw_servings = pref_src.get("target_servings") or pref_src.get("servings") or 2
+    try:
+        target_servings = max(1, min(20, int(raw_servings)))
+    except (TypeError, ValueError):
+        target_servings = 2
+
+    pantry_parts: list[str] = []
+    if pref_src.get("pantry_notes"):
+        pantry_parts.append(str(pref_src["pantry_notes"]).strip())
+    if vn.get("text"):
+        pantry_parts.append(str(vn["text"]).strip())
+    elif vn.get("visual_notes_text"):
+        pantry_parts.append(str(vn["visual_notes_text"]).strip())
+
+    pantry_notes = "; ".join(p for p in pantry_parts if p) or None
+
+    return UserPreferences(
+        allergies=list(allergies),
+        dietary_tags=list(dietary_tags),
+        spice_level=spice_level,
+        target_servings=target_servings,
+        pantry_notes=pantry_notes,
+    )
+
+
+def _frontend_dict_to_recipe_response(recipe: dict) -> Any:
+    """Convert the frontend recipe dict into a `src.schemas.RecipeResponse` for Q&A."""
+    schemas_mod = importlib.import_module("src.schemas")
+    IngredientItem = getattr(schemas_mod, "IngredientItem")
+    CookingStep = getattr(schemas_mod, "CookingStep")
+    OriginalRecipe = getattr(schemas_mod, "OriginalRecipe")
+    AdaptedRecipe = getattr(schemas_mod, "AdaptedRecipe")
+    RecipeResponse = getattr(schemas_mod, "RecipeResponse")
+
+    title = str(recipe.get("title") or "Untitled Recipe").strip() or "Untitled Recipe"
+    description = str(recipe.get("description") or f"Home-style {title}").strip()
+    servings = str(recipe.get("servings") or "Not specified").strip()
+
+    items = []
+    for raw_ing in recipe.get("ingredients") or []:
+        if isinstance(raw_ing, dict):
+            name = str(raw_ing.get("name") or "Ingredient").strip() or "Ingredient"
+            qty = str(raw_ing.get("quantity") or "").strip()
+            unit = str(raw_ing.get("unit") or "").strip()
+            combined_qty = f"{qty} {unit}".strip() or "as needed"
+            note = str(raw_ing.get("note") or raw_ing.get("original_phrase") or "").strip() or None
+            items.append(
+                IngredientItem(
+                    name=name,
+                    quantity=combined_qty,
+                    notes=note,
+                    is_estimated=bool(raw_ing.get("uncertain", False)),
+                )
+            )
+        else:
+            text = str(raw_ing).strip()
+            if text:
+                items.append(IngredientItem(name=text, quantity="as needed", is_estimated=True))
+
+    if not items:
+        items = [IngredientItem(name="Recipe ingredients", quantity="as needed")]
+
+    steps = []
+    for idx, raw_step in enumerate(recipe.get("steps") or [], start=1):
+        instruction = _format_cooking_step(raw_step)
+        if instruction:
+            steps.append(CookingStep(step_number=idx, instruction=instruction))
+    if not steps:
+        steps = [CookingStep(step_number=1, instruction="Follow the prepared cooking instructions.")]
+
+    unclear = [
+        str(u).strip() for u in (recipe.get("unclear_steps") or []) if str(u).strip()
+    ]
+    tips = [str(t).strip() for t in (recipe.get("tips") or []) if str(t).strip()]
+    chef_tip = tips[0] if tips else "Taste and adjust seasoning before serving."
+
+    orig = OriginalRecipe(
+        title=title,
+        servings=servings,
+        ingredients=items,
+        steps=steps,
+        missing_or_unclear_details=unclear,
+    )
+    adapted = AdaptedRecipe(
+        adapted_title=title,
+        target_servings=servings,
+        ingredients=items,
+        steps=steps,
+        changes_made=[],
+        chef_tip=chef_tip,
+    )
+    return RecipeResponse(
+        title=title,
+        dish_summary=description,
+        original_recipe=orig,
+        my_touch_recipe=adapted,
+    )
+
+
+def _wrap_audio_pipeline_transcribe(fn_transcribe: Callable) -> Callable:
+    """Adapt `audio_pipeline.transcribe_audio` to frontend's `transcribe_audio(file)` contract."""
+
+    def _wrapped(file: Any) -> dict:
+        audio_input = file
+        if isinstance(file, (bytes, bytearray)):
+            audio_input = _NamedAudioBytes(bytes(file))
+        elif not getattr(file, "name", None):
+            if hasattr(file, "getvalue"):
+                audio_input = _NamedAudioBytes(file.getvalue())
+            elif hasattr(file, "read"):
+                data = file.read()
+                if hasattr(file, "seek"):
+                    file.seek(0)
+                audio_input = _NamedAudioBytes(data)
+
+        result = fn_transcribe(audio_input)
+        if isinstance(result, dict) and not result.get("source_filename"):
+            result = {**result, "source_filename": getattr(audio_input, "name", None)}
+        return result
+
+    return _wrapped
+
+
+def _wrap_recipe_agent_generate(fn_generate: Callable) -> Callable:
+    """Adapt `src.recipe_agent.generate_recipe` to frontend's `(transcript, visual_notes)` contract."""
+
+    def _wrapped(transcript: str, visual_notes: dict | None = None) -> dict:
+        enriched_transcript = (transcript or "").strip()
+        if isinstance(visual_notes, dict):
+            note_text = str(
+                visual_notes.get("text") or visual_notes.get("visual_notes_text") or ""
+            ).strip()
+            if note_text:
+                enriched_transcript = (
+                    f"{enriched_transcript}\n\n"
+                    f"Visual / utensil measurement notes from cook: {note_text}"
+                )
+
+        prefs = _build_user_preferences(visual_notes)
+        raw_response = fn_generate(enriched_transcript, preferences=prefs)
+        if isinstance(raw_response, dict):
+            return raw_response
+        return _recipe_response_to_frontend_dict(raw_response)
+
+    return _wrapped
+
+
 def _load_real_backend() -> tuple[Callable, Callable, Callable] | None:
     """Try importing teammates' real backend functions.
 
-    Expected teammate module paths (customize these once your team finalizes names):
-    - `backend.transcribe.transcribe_audio` (or `services.transcribe_audio`)
-    - `backend.recipe.generate_recipe` (or `services.generate_recipe`)
-    - `backend.storage.save_recipe` / `storage.save_recipe` / `recipe_storage.save_recipe`
-
-    Returns None if all three real modules are not present yet.
+    Supports this repository's wired modules (`audio_pipeline`, `src.recipe_agent`,
+    `storage` / `recipe_storage`) as well as generic `backend.*` layouts.
     """
+    # Primary team layout in this repository
+    try:
+        m_audio = importlib.import_module("audio_pipeline")
+        m_agent = importlib.import_module("src.recipe_agent")
+        m_storage = importlib.import_module("storage")
+        fn_transcribe = getattr(m_audio, "transcribe_audio")
+        fn_generate = getattr(m_agent, "generate_recipe")
+        fn_save = getattr(m_storage, "save_recipe")
+        return (
+            _wrap_audio_pipeline_transcribe(fn_transcribe),
+            _wrap_recipe_agent_generate(fn_generate),
+            fn_save,
+        )
+    except (ImportError, AttributeError):
+        pass
+
     candidate_modules = [
         # Option A: single package `backend` exporting all three functions
         ("backend", "backend", "backend"),
@@ -105,6 +415,14 @@ def _load_real_storage_fn(fn_name: str) -> Callable | None:
 
 def _load_real_transcribe_fn() -> Callable | None:
     """Independently locate transcribe_audio() if available."""
+    try:
+        mod = importlib.import_module("audio_pipeline")
+        fn = getattr(mod, "transcribe_audio", None)
+        if callable(fn):
+            return _wrap_audio_pipeline_transcribe(fn)
+    except ImportError:
+        pass
+
     for mod_name in ("backend", "backend.transcription", "transcription"):
         try:
             mod = importlib.import_module(mod_name)
@@ -118,6 +436,14 @@ def _load_real_transcribe_fn() -> Callable | None:
 
 def _load_real_generate_fn() -> Callable | None:
     """Independently locate generate_recipe() if available."""
+    try:
+        mod = importlib.import_module("src.recipe_agent")
+        fn = getattr(mod, "generate_recipe", None)
+        if callable(fn):
+            return _wrap_recipe_agent_generate(fn)
+    except ImportError:
+        pass
+
     for mod_name in ("backend", "backend.recipe_generator", "recipe_generator"):
         try:
             mod = importlib.import_module(mod_name)
@@ -152,9 +478,14 @@ def _normalize_transcript(raw_result: Any) -> dict:
 
     if isinstance(raw_result, dict):
         text = raw_result.get("text") or raw_result.get("transcript") or ""
+        language = (
+            raw_result.get("language")
+            or raw_result.get("language_code")
+            or "Unknown"
+        )
         return {
             "text": str(text).strip(),
-            "language": raw_result.get("language", "Unknown"),
+            "language": str(language),
             "confidence": raw_result.get("confidence"),
             "duration_seconds": raw_result.get("duration_seconds"),
             "source_filename": raw_result.get("source_filename"),
@@ -167,7 +498,10 @@ def _normalize_transcript(raw_result: Any) -> dict:
 
 
 def _normalize_recipe(raw_recipe: Any) -> dict:
-    """Validate and normalize the dictionary returned by generate_recipe()."""
+    """Validate and normalize the dictionary (or RecipeResponse) returned by generate_recipe()."""
+    if hasattr(raw_recipe, "original_recipe"):
+        raw_recipe = _recipe_response_to_frontend_dict(raw_recipe)
+
     if not isinstance(raw_recipe, dict):
         raise TypeError(
             "generate_recipe() must return a dictionary, "
@@ -200,7 +534,9 @@ def _normalize_recipe(raw_recipe: Any) -> dict:
             )
 
     steps = [
-        str(step) for step in (raw_recipe.get("steps") or []) if str(step).strip()
+        _format_cooking_step(step)
+        for step in (raw_recipe.get("steps") or [])
+        if _format_cooking_step(step)
     ]
     tips = [str(tip) for tip in (raw_recipe.get("tips") or []) if str(tip).strip()]
     unclear_steps = [
@@ -374,12 +710,31 @@ def ask_cooking_assistant(
     """Answer a mid-cook 'What if?' question.
 
     Returns `(answer_text, used_live_backend)`.
-    Falls back cleanly to the local recipe-aware helper if no live hook exists yet.
+    Uses `src.recipe_agent.ask_cooking_assistant` in live mode and falls back cleanly
+    to the local recipe-aware helper if no live hook exists.
     """
     if not use_mock:
         fn_ask = _load_optional_backend_fn("ask_cooking_assistant")
         if fn_ask is not None:
             return str(fn_ask(question, recipe, preferences or {})), True
+
+        try:
+            agent_mod = importlib.import_module("src.recipe_agent")
+            fn_agent_ask = getattr(agent_mod, "ask_cooking_assistant", None)
+            if callable(fn_agent_ask):
+                recipe_ctx = _frontend_dict_to_recipe_response(recipe or {})
+                layer = (
+                    "original"
+                    if str((recipe or {}).get("layer", "")).strip().lower() == "original"
+                    else "my_touch"
+                )
+                prompt_q = (question or "").strip()
+                if preferences:
+                    prompt_q = f"{prompt_q}\n(User kitchen preferences: {preferences})"
+                return str(fn_agent_ask(prompt_q, recipe_ctx, active_layer=layer)), True
+        except ImportError:
+            pass
+
     return mock_backend.ask_cooking_assistant(question, recipe, preferences), False
 
 

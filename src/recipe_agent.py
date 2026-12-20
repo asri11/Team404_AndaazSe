@@ -56,7 +56,7 @@ def _build_bedrock_model() -> BedrockModel:
         model_id=model_id,
         boto_session=session,
         temperature=0.2,
-        max_tokens=1500,
+        max_tokens=4096,
     )
 
 
