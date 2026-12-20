@@ -155,7 +155,7 @@ def test_live_backend_missing_modules_shows_clear_error() -> None:
     at.button(key="process_audio_btn").click().run()
 
     assert not at.exception
-    assert any("Real backend modules were not found" in e.value for e in at.error)
+    assert any("Real backend transcription module was not found" in e.value for e in at.error)
 
 
 # ---------------------------------------------------------------------------
