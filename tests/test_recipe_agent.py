@@ -166,16 +166,18 @@ def test_env_fallback_ignores_blank_strings(monkeypatch):
         return SimpleNamespace(region_name=kwargs.get("region_name"))
 
     class FakeBedrockModel:
-        def __init__(self, model_id, boto_session, temperature):
+        def __init__(self, model_id, boto_session, temperature, max_tokens):
             self.model_id = model_id
             self.boto_session = boto_session
             self.temperature = temperature
+            self.max_tokens = max_tokens
 
     monkeypatch.setattr(recipe_agent.boto3, "Session", fake_session)
     monkeypatch.setattr(recipe_agent, "BedrockModel", FakeBedrockModel)
 
     model = _build_bedrock_model()
     assert model.model_id == "apac.amazon.nova-pro-v1:0"
+    assert model.max_tokens == 1500
     assert session_calls[-1] == {"region_name": "ap-south-1"}
 
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIATEST")
